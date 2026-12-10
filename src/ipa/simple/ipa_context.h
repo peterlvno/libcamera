@@ -22,6 +22,12 @@
 
 namespace libcamera {
 
+namespace ipa {
+
+class CameraSensorHelper;
+
+} /* namespace ipa */
+
 namespace ipa::soft {
 
 struct IPASessionConfiguration {
@@ -92,6 +98,22 @@ struct IPAContext {
 	FCQueue<IPAFrameContext> frameContexts;
 	ControlInfoMap::Map ctrlMap;
 	bool ccmEnabled = false;
+
+	/*
+	 * Application exposure settings. They are kept across configure()
+	 * so that a lock or a manual value survives a mode switch, such as a
+	 * still capture at full resolution.
+	 */
+	struct {
+		bool autoExposure = true;
+		bool autoGain = true;
+		std::optional<double> exposureTimeUs;
+		std::optional<double> gain;
+	} agcControls;
+
+	/* Only valid during init(), for algorithms to size their controls. */
+	const ControlInfoMap *sensorControls = nullptr;
+	const CameraSensorHelper *camHelper = nullptr;
 };
 
 } /* namespace ipa::soft */

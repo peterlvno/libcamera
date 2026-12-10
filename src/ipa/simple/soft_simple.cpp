@@ -134,7 +134,10 @@ int IPASoftSimple::init(const IPASettings &settings,
 		return -EINVAL;
 	}
 
+	context_.sensorControls = &sensorControls;
+	context_.camHelper = camHelper_.get();
 	int ret = createAlgorithms(context_, (*data)["algorithms"]);
+	context_.sensorControls = nullptr;
 	if (ret)
 		return ret;
 
