@@ -8,6 +8,8 @@
 
 #include "adjust.h"
 
+#include <algorithm>
+
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
 
@@ -24,8 +26,34 @@ constexpr float kDefaultSaturation = 1.0f;
 
 LOG_DEFINE_CATEGORY(IPASoftAdjust)
 
-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
+int Adjust::init(IPAContext &context, const ValueNode &tuningData)
 {
+	/*
+	 * Tuning (optional):
+	 *   gamma: { gain: [ 1.0, 4.0, 16.0 ], value: [ 2.2, 2.3, 2.6 ] }
+	 * piecewise linear in analogue gain.
+	 */
+	const ValueNode &gamma = tuningData["gamma"];
+	if (gamma.isDictionary()) {
+		for (const auto &[key, out] : { std::pair{ "gain", &gammaGains_ },
+						std::pair{ "value", &gammaValues_ } }) {
+			const ValueNode &list = gamma[key];
+			if (!list.isList())
+				break;
+			for (const auto &v : list.asList())
+				out->push_back(v.get<float>(0.0f));
+		}
+		if (gammaGains_.empty() || gammaGains_.size() != gammaValues_.size() ||
+		    !std::is_sorted(gammaGains_.begin(), gammaGains_.end()) ||
+		    std::any_of(gammaValues_.begin(), gammaValues_.end(),
+				[](float g) { return g < 0.5f || g > 5.0f; })) {
+			LOG(IPASoftAdjust, Error)
+				<< "gamma needs 'gain' and 'value' lists of the same length,"
+				<< " gain ascending, values in [0.5, 5]";
+			return -EINVAL;
+		}
+	}
+
 	context.ctrlMap[&controls::Gamma] =
 		ControlInfo(0.1f, 10.0f, kDefaultGamma);
 	context.ctrlMap[&controls::Contrast] =
@@ -40,6 +68,7 @@ int Adjust::configure(IPAContext &context,
 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
 {
 	context.activeState.knobs.gamma = kDefaultGamma;
+	gammaFromApplication_ = false;
 	context.activeState.knobs.contrast = std::optional<float>();
 	context.activeState.knobs.saturation = std::optional<float>();
 
@@ -54,6 +83,7 @@ void Adjust::queueRequest(typename Module::Context &context,
 	const auto &gamma = controls.get(controls::Gamma);
 	if (gamma.has_value()) {
 		context.activeState.knobs.gamma = gamma.value();
+		gammaFromApplication_ = true;
 		LOG(IPASoftAdjust, Debug) << "Setting gamma to " << gamma.value();
 	}
 
@@ -92,11 +122,25 @@ void Adjust::applySaturation(Matrix<float, 3, 3> &matrix, float saturation)
 		ycbcr2rgb * saturationMatrix * rgb2ycbcr * matrix;
 }
 
+float Adjust::tunedGamma(float gain) const
+{
+	if (gain <= gammaGains_.front())
+		return gammaValues_.front();
+	if (gain >= gammaGains_.back())
+		return gammaValues_.back();
+	const size_t i = std::upper_bound(gammaGains_.begin(), gammaGains_.end(), gain) -
+			 gammaGains_.begin();
+	const float t = (gain - gammaGains_[i - 1]) / (gammaGains_[i] - gammaGains_[i - 1]);
+	return gammaValues_[i - 1] + t * (gammaValues_[i] - gammaValues_[i - 1]);
+}
+
 void Adjust::prepare(IPAContext &context,
 		     [[maybe_unused]] const uint32_t frame,
 		     IPAFrameContext &frameContext,
 		     DebayerParams *params)
 {
+	if (!gammaFromApplication_ && !gammaGains_.empty())
+		context.activeState.knobs.gamma = tunedGamma(context.activeState.agc.again);
 	frameContext.gamma = context.activeState.knobs.gamma;
 	frameContext.contrast = context.activeState.knobs.contrast;
 

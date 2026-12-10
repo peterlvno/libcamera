@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "libcamera/internal/matrix.h"
 
 #include <libipa/interpolator.h>
@@ -43,6 +45,16 @@ public:
 
 private:
 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
+	float tunedGamma(float gain) const;
+
+	/*
+	 * Optional tuned gamma over analogue gain: a higher gamma in low light
+	 * lifts the shadows far more than the highlights. Not used once an
+	 * application sets controls::Gamma.
+	 */
+	std::vector<float> gammaGains_;
+	std::vector<float> gammaValues_;
+	bool gammaFromApplication_ = false;
 };
 
 } /* namespace ipa::soft::algorithms */
