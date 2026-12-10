@@ -847,8 +847,10 @@ int DebayerEGL::start()
 
 	LOG(Debayer, Debug) << "Available fragment shader texture units " << maxTextureImageUnits;
 
-	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_)) {
+		egl_.resetEGLContext();
 		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -874,6 +876,9 @@ void DebayerEGL::stop()
 
 	if (programId_)
 		glDeleteProgram(programId_);
+	programId_ = 0;
+
+	egl_.resetEGLContext();
 }
 
 SizeRange DebayerEGL::sizes(PixelFormat inputFormat, const Size &inputSize)

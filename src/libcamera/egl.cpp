@@ -403,6 +403,9 @@ int eGL::initEGLContext()
 	EGLint numConfigs;
 	EGLConfig config;
 
+	if (context_ != EGL_NO_CONTEXT)
+		resetEGLContext();
+
 	display_ = probeDisplay();
 	if (display_ == EGL_NO_DISPLAY) {
 		LOG(eGL, Error) << "Unable to probe display";
@@ -460,6 +463,27 @@ int eGL::initEGLContext()
 fail:
 
 	return -ENODEV;
+}
+
+/**
+ * \brief Unbind and destroy the current EGL context
+ *
+ * Releases the thread's current EGL context binding and destroys the
+ * underlying context and surface if allocated.
+ */
+void eGL::resetEGLContext()
+{
+	if (context_ != EGL_NO_CONTEXT) {
+		ASSERT(tid_ == Thread::currentId());
+		eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+		eglDestroyContext(display_, context_);
+		context_ = EGL_NO_CONTEXT;
+	}
+
+	if (surface_ != EGL_NO_SURFACE) {
+		eglDestroySurface(display_, surface_);
+		surface_ = EGL_NO_SURFACE;
+	}
 }
 
 /**

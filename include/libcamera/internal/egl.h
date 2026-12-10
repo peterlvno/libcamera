@@ -103,6 +103,7 @@ public:
 	~eGL();
 
 	int initEGLContext();
+	void resetEGLContext();
 	static bool isAvailable();
 
 	int createInputDMABufTexture2D(eGLImage &eglImage, int fd);
