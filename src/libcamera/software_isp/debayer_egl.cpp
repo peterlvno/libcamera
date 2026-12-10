@@ -656,10 +656,9 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 			inDmaSyncer.emplace(input->planes()[0].fd, DmaSyncer::SyncType::Read);
 			inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
 		}
-		const bool focus = params.measureFocus &&
-				   inputPixelFormat_ == formats::SBGGR10_CSI2P;
-		stats_->processFrame(frame, 0, inMapped.value(),
-				     focus ? Size(width_, height_) : Size());
+		const bool bggr10 = inputPixelFormat_ == formats::SBGGR10_CSI2P;
+		stats_->processFrame(frame, 0, inMapped.value(), Size(width_, height_),
+				     bggr10 && params.tiledAwb, bggr10 && params.measureFocus);
 	}
 	inDmaSyncer.reset();
 

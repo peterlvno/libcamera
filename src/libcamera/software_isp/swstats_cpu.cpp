@@ -392,6 +392,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
 		LOG(SwStatsCpu, Error) << "Calling startFrame() without setWindow()";
 
 	sharedStats_->focusFoM = 0;
+	sharedStats_->awbTileCount = 0;
 	for (auto &s : stats_) {
 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
 		s.yHistogram.fill(0);
@@ -597,6 +598,44 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
 	}
 }
 
+void SwStatsCpu::processAwbTiles(const MappedFrameBuffer &in, Size size)
+{
+	constexpr unsigned int tileSize = 128;
+	constexpr unsigned int sampleStep = 8;
+	constexpr unsigned int clippingThreshold = 251;
+	const unsigned int columns = (size.width + tileSize - 1) / tileSize;
+	const unsigned int rows = (size.height + tileSize - 1) / tileSize;
+	if (columns * rows > sharedStats_->awbTiles.size())
+		return;
+
+	const uint8_t *data = in.planes()[0].data();
+	for (unsigned int ty = 0; ty < rows; ++ty) {
+		for (unsigned int tx = 0; tx < columns; ++tx) {
+			SwIspStats::AwbTile tile{};
+			const unsigned int bottom = std::min(size.height - 1, (ty + 1) * tileSize);
+			const unsigned int right = std::min(size.width - 1, (tx + 1) * tileSize);
+			for (unsigned int y = ty * tileSize; y < bottom; y += sampleStep) {
+				const uint8_t *top = data + y * stride_;
+				const uint8_t *next = top + stride_;
+				for (unsigned int x = tx * tileSize; x < right; x += sampleStep) {
+					const unsigned int i = x * 5 / 4;
+					const unsigned int blue = top[i];
+					const unsigned int green0 = top[i + 1];
+					const unsigned int green1 = next[i];
+					const unsigned int red = next[i + 1];
+					if (std::max({ red, green0, green1, blue }) >= clippingThreshold)
+						continue;
+					tile.red += red;
+					tile.green += (green0 + green1) / 2;
+					tile.blue += blue;
+					++tile.count;
+				}
+			}
+			sharedStats_->awbTiles[sharedStats_->awbTileCount++] = tile;
+		}
+	}
+}
+
 int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size) const
 {
 	/* Compare same-phase green pixels in the central two thirds. */
@@ -627,12 +666,14 @@ int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size) const
  * \param[in] frame The frame number
  * \param[in] bufferId ID of the statistics buffer
  * \param[in] input The frame to process
- * \param[in] focusSize Size of the BGGR RAW10 frame for contrast autofocus
+ * \param[in] inputSize Size of the BGGR RAW10 frame
+ * \param[in] tiledAwb Enable tiled white balance statistics
+ * \param[in] measureFocus Enable contrast autofocus statistics
  *
  * This may only be called after a successful setWindow() call.
  */
 void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input,
-			      Size focusSize)
+			      Size inputSize, bool tiledAwb, bool measureFocus)
 {
 	if (frame % kStatPerNumFrames) {
 		finishFrame(frame, bufferId);
@@ -642,8 +683,10 @@ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuff
 	bench_.startFrame();
 	startFrame(frame);
 	(this->*processFrame_)(input);
-	if (!focusSize.isNull())
-		sharedStats_->focusFoM = measureFocus(input, focusSize);
+	if (tiledAwb)
+		processAwbTiles(input, inputSize);
+	if (measureFocus)
+		sharedStats_->focusFoM = this->measureFocus(input, inputSize);
 	finishFrame(frame, bufferId);
 	bench_.finishFrame();
 }

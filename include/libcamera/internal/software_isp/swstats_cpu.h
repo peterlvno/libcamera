@@ -57,7 +57,7 @@ public:
 	void startFrame(uint32_t frame);
 	void finishFrame(uint32_t frame, uint32_t bufferId);
 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input,
-			  Size focusSize);
+			  Size inputSize, bool tiledAwb, bool measureFocus);
 
 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
 	{
@@ -104,6 +104,7 @@ private:
 	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
 
 	void processBayerFrame2(MappedFrameBuffer &in);
+	void processAwbTiles(const MappedFrameBuffer &in, Size size);
 	int32_t measureFocus(const MappedFrameBuffer &in, Size size) const;
 
 	processFrameFn processFrame_;

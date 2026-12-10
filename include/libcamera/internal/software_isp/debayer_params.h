@@ -23,6 +23,7 @@ struct DebayerParams {
 						 0.0, 0.0, 1.0 } };
 	RGB<float> blackLevel = RGB<float>({ 0.0, 0.0, 0.0 });
 	bool measureFocus = false;
+	bool tiledAwb = false;
 	float gamma = 1.0;
 	float contrastExp = 1.0;
 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });

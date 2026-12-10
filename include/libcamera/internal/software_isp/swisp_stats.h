@@ -46,6 +46,13 @@ struct SwIspStats {
 
 	/** \brief Contrast figure of merit from the central green pixels */
 	int32_t focusFoM;
+
+	/* BGGR samples grouped into 128x128 tiles, excluding clipped pixels. */
+	struct AwbTile {
+		uint32_t red, green, blue, count;
+	};
+	std::array<AwbTile, 1024> awbTiles;
+	unsigned int awbTileCount;
 };
 
 } /* namespace libcamera */
