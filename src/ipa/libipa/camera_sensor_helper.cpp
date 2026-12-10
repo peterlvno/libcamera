@@ -853,6 +853,22 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("s5k4h7", CameraSensorHelperS5k4h7)
 
+class CameraSensorHelperSc202cs : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperSc202cs()
+	{
+		/* Black level of 65 at 10 bits */
+		blackLevel_ = 4160;
+		/*
+		 * The driver exposes the gain in 1/128 steps (128 = 1x) and
+		 * splits it into the coarse (1x..16x) and fine gain registers.
+		 */
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("sc202cs", CameraSensorHelperSc202cs)
+
 class CameraSensorHelperVd55g1 : public CameraSensorHelper
 {
 public:
