@@ -507,8 +507,8 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
 
 		patternSize_.height = 2;
 
-		/* Skip every 3th and 4th line, sample every other 2x2 block */
-		ySkipMask_ = 0x02;
+		/* Skip more lines on high-res (>= 2000px) sensors so CPU stats stay < 5 ms */
+		ySkipMask_ = inputCfg.size.width >= 2000 ? 0x0e : 0x02;
 		xShift_ = 0;
 		sumShift_ = 0;
 		processFrame_ = &SwStatsCpu::processBayerFrame2;
