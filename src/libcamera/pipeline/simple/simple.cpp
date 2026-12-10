@@ -374,6 +374,17 @@ public:
 		bool locked = false;
 	} contrastFocus_;
 
+	/* Application autofocus settings; they outlive configure() and start(). */
+	struct AfControl {
+		controls::AfModeEnum mode = controls::AfModeContinuous;
+		bool triggered = false;
+		bool paused = false;
+		bool pauseDeferred = false;
+		controls::AfStateEnum result = controls::AfStateIdle;
+	} afControl_;
+	int32_t lensCode_ = -1;
+	void processAfControls(const ControlList &controls);
+
 	std::vector<std::unique_ptr<FrameBuffer>> conversionBuffers_;
 	struct RequestOutputs {
 		Request *request;
@@ -398,6 +409,11 @@ private:
 	void metadataReady(uint32_t frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
 	void updateContrastFocus(uint32_t frame, const ControlList &metadata);
+	bool afControllable() const;
+	void addAfControls();
+	void restartContrastFocus();
+	void afMetadata(ControlList &metadata) const;
+	std::pair<int32_t, int32_t> lensMapRange() const;
 	bool moveContrastFocus(uint32_t frame, int32_t position);
 	void startContrastScan(uint32_t frame, int32_t first, int32_t last, bool bounded);
 };
@@ -656,6 +672,7 @@ int SimpleCameraData::init()
 			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
+			addAfControls();
 		}
 	}
 
@@ -1068,6 +1085,7 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
 
 	updateContrastFocus(frame, metadata);
 	info->request->_d()->metadata().merge(metadata);
+	afMetadata(info->request->_d()->metadata());
 	info->metadataProcessed = true;
 	tryCompleteRequest(info->request);
 }
@@ -1081,6 +1099,7 @@ bool SimpleCameraData::moveContrastFocus(uint32_t frame, int32_t position)
 	}
 
 	contrastFocus_.position = position;
+	lensCode_ = position;
 	/* Skip the in-flight frames and allow the actuator to settle. */
 	contrastFocus_.nextFrame = frame + 8;
 	return true;
@@ -1116,6 +1135,20 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 	const bool stable = af.exposure > 0.0 &&
 			    std::abs(signal - af.exposure) <= af.exposure * 0.03;
 	af.exposure = signal;
+
+	switch (afControl_.mode) {
+	case controls::AfModeManual:
+		return;
+	case controls::AfModeAuto:
+		/* One scan per trigger, then hold the lens. */
+		if (!afControl_.triggered)
+			return;
+		break;
+	default:
+		if (afControl_.paused)
+			return;
+		break;
+	}
 
 	if (af.locked) {
 		if (!stable || *score <= 0) {
@@ -1191,11 +1224,159 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 	}
 
 	if (moveContrastFocus(frame, af.bestPosition)) {
+		afControl_.triggered = false;
+		afControl_.result = weakPeak ? controls::AfStateFailed
+					     : controls::AfStateFocused;
+		if (afControl_.pauseDeferred) {
+			afControl_.paused = true;
+			afControl_.pauseDeferred = false;
+		}
 		af.locked = true;
 		af.referenceScore = 0;
 		af.changedSamples = 0;
 		LOG(SimplePipeline, Info) << "Contrast AF selected position " << af.bestPosition
 					  << " with score " << af.bestScore;
+	}
+}
+
+/*
+ * LensPosition is in dioptres. Without a calibrated lens, map the tuned focus
+ * range (or the whole VCM range) linearly onto 0 (infinity) to 10 (10 cm).
+ */
+static constexpr float kMaxLensDioptres = 10.0f;
+
+bool SimpleCameraData::afControllable() const
+{
+	return swIsp_ && sensor_->focusLens() && swIsp_->contrastAfEnabled();
+}
+
+std::pair<int32_t, int32_t> SimpleCameraData::lensMapRange() const
+{
+	const auto &range = sensor_->focusLens()->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
+	const int32_t min = range.min().get<int32_t>();
+	const int32_t max = range.max().get<int32_t>();
+	const auto [first, last] = swIsp_->contrastAfRange();
+	if (first >= min && last <= max && first < last)
+		return { first, last };
+	return { min, max };
+}
+
+void SimpleCameraData::addAfControls()
+{
+	if (!afControllable())
+		return;
+
+	ControlInfoMap::Map map;
+	for (const auto &[id, info] : controlInfo_)
+		map.emplace(id, info);
+	map[&controls::AfMode] = ControlInfo(controls::AfModeValues,
+					     ControlValue(controls::AfModeContinuous));
+	map[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
+	map[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
+	map[&controls::LensPosition] = ControlInfo(0.0f, kMaxLensDioptres, 1.0f);
+	controlInfo_ = ControlInfoMap(std::move(map), controls::controls);
+}
+
+void SimpleCameraData::restartContrastFocus()
+{
+	auto &af = contrastFocus_;
+	af.locked = false;
+	af.position = -1;
+	af.stableSamples = 0;
+	af.referenceScore = 0;
+	af.changedSamples = 0;
+}
+
+void SimpleCameraData::processAfControls(const ControlList &controls)
+{
+	if (!afControllable())
+		return;
+
+	auto &a = afControl_;
+	if (const auto mode = controls.get(controls::AfMode)) {
+		const auto next = static_cast<controls::AfModeEnum>(*mode);
+		if (next != a.mode) {
+			a.mode = next;
+			a.triggered = false;
+			a.paused = false;
+			a.pauseDeferred = false;
+			a.result = controls::AfStateIdle;
+			restartContrastFocus();
+		}
+	}
+
+	if (const auto trigger = controls.get(controls::AfTrigger);
+	    trigger && a.mode == controls::AfModeAuto) {
+		a.triggered = *trigger == controls::AfTriggerStart;
+		a.result = controls::AfStateIdle;
+		restartContrastFocus();
+	}
+
+	if (const auto pause = controls.get(controls::AfPause);
+	    pause && a.mode == controls::AfModeContinuous) {
+		const bool scanning = contrastFocus_.position >= 0 && !contrastFocus_.locked;
+		switch (*pause) {
+		case controls::AfPauseImmediate:
+			a.paused = true;
+			a.pauseDeferred = false;
+			break;
+		case controls::AfPauseDeferred:
+			a.paused = !scanning;
+			a.pauseDeferred = scanning;
+			break;
+		default:
+			a.paused = false;
+			a.pauseDeferred = false;
+			break;
+		}
+	}
+
+	if (const auto lens = controls.get(controls::LensPosition);
+	    lens && a.mode == controls::AfModeManual) {
+		const auto &range = sensor_->focusLens()->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
+		const auto [infinity, macro] = lensMapRange();
+		const float dioptres = std::clamp(*lens, 0.0f, kMaxLensDioptres);
+		const int32_t code = std::clamp<int32_t>(
+			std::lround(infinity + dioptres / kMaxLensDioptres * (macro - infinity)),
+			range.min().get<int32_t>(), range.max().get<int32_t>());
+		if (!sensor_->focusLens()->setFocusPosition(code))
+			lensCode_ = code;
+	}
+}
+
+void SimpleCameraData::afMetadata(ControlList &metadata) const
+{
+	if (!afControllable())
+		return;
+
+	const auto &a = afControl_;
+	const auto &af = contrastFocus_;
+	controls::AfStateEnum state;
+	switch (af.enabled ? a.mode : controls::AfModeManual) {
+	case controls::AfModeManual:
+		state = controls::AfStateIdle;
+		break;
+	case controls::AfModeAuto:
+		state = a.triggered ? controls::AfStateScanning : a.result;
+		break;
+	default:
+		state = af.locked ? a.result : controls::AfStateScanning;
+		break;
+	}
+	metadata.set(controls::AfState, state);
+
+	if (a.mode == controls::AfModeContinuous)
+		metadata.set(controls::AfPauseState,
+			     a.paused ? controls::AfPauseStatePaused
+			     : a.pauseDeferred ? controls::AfPauseStatePausing
+					       : controls::AfPauseStateRunning);
+
+	if (lensCode_ >= 0) {
+		const auto [infinity, macro] = lensMapRange();
+		metadata.set(controls::LensPosition,
+			     std::clamp((lensCode_ - infinity) * kMaxLensDioptres /
+						(macro - infinity),
+					0.0f, kMaxLensDioptres));
 	}
 }
 
@@ -1950,8 +2131,10 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
 	data->frameInfo_.create(request, metadataRequired);
 	if (data->useConversion_) {
 		data->conversionQueue_.push({ request, std::move(buffers) });
-		if (data->swIsp_)
+		if (data->swIsp_) {
+			data->processAfControls(request->controls());
 			data->swIsp_->queueRequest(request->sequence(), request->controls());
+		}
 	}
 
 	return 0;
