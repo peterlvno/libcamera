@@ -54,6 +54,7 @@ public:
 	int loadConfiguration([[maybe_unused]] const std::string &filename) { return 0; }
 
 	bool isValid() const;
+	bool contrastAfEnabled() const { return contrastAf_ && gpuDebayer_; }
 
 	std::vector<PixelFormat> formats(PixelFormat input);
 
@@ -100,6 +101,8 @@ private:
 	DebayerParams debayerParams_;
 	DmaBufAllocator dmaHeap_;
 	bool ccmEnabled_;
+	bool contrastAf_ = false;
+	bool gpuDebayer_;
 
 	std::unique_ptr<ipa::soft::IPAProxySoft> ipa_;
 	std::deque<FrameBuffer *> queuedInputBuffers_;

@@ -10,6 +10,7 @@ import "include/libcamera/ipa/core.mojom";
 
 struct IPAConfigInfo {
 	libcamera.IPACameraSensorInfo sensorInfo;
+	bool measureFocus;
 	libcamera.ControlInfoMap sensorControls;
 };
 
@@ -19,7 +20,7 @@ interface IPASoftInterface {
 	     libcamera.SharedFD fdParams,
 	     libcamera.IPACameraSensorInfo sensorInfo,
 	     libcamera.ControlInfoMap sensorControls)
-		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool ccmEnabled);
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool ccmEnabled, bool contrastAf);
 	start() => (int32 ret);
 	stop();
 	configure(IPAConfigInfo configInfo)

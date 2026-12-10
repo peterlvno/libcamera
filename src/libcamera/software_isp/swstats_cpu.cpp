@@ -11,6 +11,8 @@
 
 #include "libcamera/internal/software_isp/swstats_cpu.h"
 
+#include <algorithm>
+
 #include <libcamera/base/log.h>
 
 #include <libcamera/stream.h>
@@ -389,6 +391,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
 	if (window_.width == 0)
 		LOG(SwStatsCpu, Error) << "Calling startFrame() without setWindow()";
 
+	sharedStats_->focusFoM = 0;
 	for (auto &s : stats_) {
 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
 		s.yHistogram.fill(0);
@@ -594,15 +597,42 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
 	}
 }
 
+int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size) const
+{
+	/* Compare same-phase green pixels in the central two thirds. */
+	const unsigned int left = (size.width / 6 + 7) & ~7u;
+	const unsigned int top = (size.height / 6 + 7) & ~7u;
+	const unsigned int right = size.width - left;
+	const unsigned int bottom = size.height - top;
+	const uint8_t *data = in.planes()[0].data();
+	uint64_t energy = 0, light = 0;
+	for (unsigned int y = top; y + 4 < bottom; y += 8) {
+		const uint8_t *row = data + y * stride_;
+		const uint8_t *below = row + 4 * stride_;
+		for (unsigned int x = left; x + 4 < right; x += 8) {
+			const unsigned int offset = x * 5 / 4 + 1;
+			const int green = row[offset];
+			const int horizontal = std::max(std::abs(green - row[offset + 5]) - 3, 0);
+			const int vertical = std::max(std::abs(green - below[offset]) - 3, 0);
+			energy += horizontal * horizontal + vertical * vertical;
+			light += green;
+		}
+	}
+
+	return light ? energy * 1024 / light : 0;
+}
+
 /**
  * \brief Calculate statistics for a frame in one go
  * \param[in] frame The frame number
  * \param[in] bufferId ID of the statistics buffer
  * \param[in] input The frame to process
+ * \param[in] focusSize Size of the BGGR RAW10 frame for contrast autofocus
  *
  * This may only be called after a successful setWindow() call.
  */
-void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input)
+void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input,
+			      Size focusSize)
 {
 	if (frame % kStatPerNumFrames) {
 		finishFrame(frame, bufferId);
@@ -612,6 +642,8 @@ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuff
 	bench_.startFrame();
 	startFrame(frame);
 	(this->*processFrame_)(input);
+	if (!focusSize.isNull())
+		sharedStats_->focusFoM = measureFocus(input, focusSize);
 	finishFrame(frame, bufferId);
 	bench_.finishFrame();
 }

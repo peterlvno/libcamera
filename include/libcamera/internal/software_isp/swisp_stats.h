@@ -43,6 +43,9 @@ struct SwIspStats {
 	 * \brief A histogram of luminance values of all the sampled pixels
 	 */
 	Histogram yHistogram;
+
+	/** \brief Contrast figure of merit from the central green pixels */
+	int32_t focusFoM;
 };
 
 } /* namespace libcamera */

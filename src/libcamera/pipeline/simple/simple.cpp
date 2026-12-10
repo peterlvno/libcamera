@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <list>
 #include <map>
@@ -28,12 +29,14 @@
 #include <libcamera/camera.h>
 #include <libcamera/color_space.h>
 #include <libcamera/control_ids.h>
+#include <libcamera/formats.h>
 #include <libcamera/geometry.h>
 #include <libcamera/pixel_format.h>
 #include <libcamera/stream.h>
 
 #include "libcamera/internal/camera.h"
 #include "libcamera/internal/camera_manager.h"
+#include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor.h"
 #include "libcamera/internal/camera_sensor_properties.h"
 #include "libcamera/internal/converter.h"
@@ -349,6 +352,20 @@ public:
 
 	std::unique_ptr<DelayedControls> delayedCtrls_;
 	bool controlsVblank_ = false;
+	struct ContrastFocus {
+		bool enabled = false;
+		uint32_t nextFrame = 0;
+		double exposure = 0.0;
+		unsigned int stableSamples = 0;
+		int32_t position = -1;
+		int32_t bestPosition = 0;
+		int32_t bestScore = 0;
+		int32_t upper = 0;
+		int32_t step = 128;
+		int32_t referenceScore = 0;
+		unsigned int changedSamples = 0;
+		bool locked = false;
+	} contrastFocus_;
 
 	std::vector<std::unique_ptr<FrameBuffer>> conversionBuffers_;
 	struct RequestOutputs {
@@ -373,6 +390,8 @@ private:
 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
 	void metadataReady(uint32_t frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
+	void updateContrastFocus(uint32_t frame, const ControlList &metadata);
+	bool moveContrastFocus(uint32_t frame, int32_t position);
 };
 
 class SimpleCameraConfiguration : public CameraConfiguration
@@ -1039,9 +1058,106 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
 	if (!info)
 		return;
 
+	updateContrastFocus(frame, metadata);
 	info->request->_d()->metadata().merge(metadata);
 	info->metadataProcessed = true;
 	tryCompleteRequest(info->request);
+}
+
+bool SimpleCameraData::moveContrastFocus(uint32_t frame, int32_t position)
+{
+	if (sensor_->focusLens()->setFocusPosition(position)) {
+		LOG(SimplePipeline, Warning) << "Failed to move focus lens to " << position;
+		contrastFocus_.enabled = false;
+		return false;
+	}
+
+	contrastFocus_.position = position;
+	/* Skip the in-flight frames and allow the actuator to settle. */
+	contrastFocus_.nextFrame = frame + 8;
+	return true;
+}
+
+void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &metadata)
+{
+	auto &af = contrastFocus_;
+	const auto score = metadata.get(controls::FocusFoM);
+	const auto exposure = metadata.get(controls::ExposureTime);
+	const auto gain = metadata.get(controls::AnalogueGain);
+	if (!af.enabled || !score || !exposure || !gain || frame < af.nextFrame)
+		return;
+
+	const double signal = *exposure * static_cast<double>(*gain);
+	const bool stable = af.exposure > 0.0 &&
+			    std::abs(signal - af.exposure) <= af.exposure * 0.03;
+	af.exposure = signal;
+
+	if (af.locked) {
+		if (!stable || *score <= 0) {
+			af.changedSamples = 0;
+			return;
+		}
+		if (!af.referenceScore) {
+			af.referenceScore = *score;
+			return;
+		}
+		if (std::abs(*score - af.referenceScore) < af.referenceScore * 0.25) {
+			af.changedSamples = 0;
+			return;
+		}
+		if (++af.changedSamples < 5)
+			return;
+		af.locked = false;
+		af.position = -1;
+		af.stableSamples = 0;
+	}
+
+	const auto &range = sensor_->focusLens()->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
+	const int32_t min = range.min().get<int32_t>();
+	const int32_t max = range.max().get<int32_t>();
+	if (af.position < 0) {
+		af.stableSamples = stable ? af.stableSamples + 1 : 0;
+		if (af.stableSamples < 3 || *score <= 0)
+			return;
+		af.bestPosition = min;
+		af.bestScore = 0;
+		af.step = 128;
+		af.upper = max;
+		moveContrastFocus(frame, min);
+		return;
+	}
+
+	/* Do not compare positions while automatic exposure is moving. */
+	if (!stable)
+		return;
+
+	LOG(SimplePipeline, Debug) << "Contrast AF position " << af.position
+				   << " score " << *score;
+	if (*score > af.bestScore) {
+		af.bestScore = *score;
+		af.bestPosition = af.position;
+	}
+
+	if (af.position < af.upper) {
+		moveContrastFocus(frame, std::min(af.position + af.step, af.upper));
+		return;
+	}
+
+	if (af.step == 128) {
+		const int32_t coarse = af.bestPosition;
+		af.step = 32;
+		af.upper = std::min(coarse + 128, max);
+		moveContrastFocus(frame, std::max(coarse - 128, min));
+		return;
+	}
+
+	if (moveContrastFocus(frame, af.bestPosition)) {
+		af.locked = true;
+		af.referenceScore = 0;
+		af.changedSamples = 0;
+		LOG(SimplePipeline, Info) << "Contrast AF selected position " << af.bestPosition
+					  << " with score " << af.bestScore;
+	}
 }
 
 void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
@@ -1594,6 +1710,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	data->useConversion_ = config->needConversion();
 
 	data->rawStream_ = nullptr;
+	data->contrastFocus_ = {};
 	for (unsigned int i = 0; i < config->size(); ++i) {
 		StreamConfiguration &cfg = config->at(i);
 		bool rawStream = isRaw(cfg);
@@ -1623,6 +1740,10 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 		if (data->sensor_->sensorInfo(&configInfo.sensorInfo))
 			configInfo.sensorInfo = {};
 		configInfo.sensorControls = data->sensor_->controls();
+		configInfo.measureFocus = data->swIsp_->contrastAfEnabled() &&
+					  data->sensor_->focusLens() &&
+					  inputCfg.pixelFormat == formats::SBGGR10_CSI2P;
+		data->contrastFocus_.enabled = configInfo.measureFocus;
 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
 	}
 }
@@ -1682,6 +1803,9 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
 
 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
 
+	const bool contrastFocus = data->contrastFocus_.enabled;
+	data->contrastFocus_ = {};
+	data->contrastFocus_.enabled = contrastFocus;
 	data->delayedCtrls_->reset();
 	if (frameStartEmitter) {
 		ret = frameStartEmitter->setFrameStartEnabled(true);
