@@ -8,4 +8,5 @@ soft_simple_ipa_algorithms = files([
     'ccm.cpp',
     'denoise.cpp',
     'lsc.cpp',
+    'sharpen.cpp',
 ])

@@ -135,6 +135,8 @@ private:
 	GLint denoiseTexel_ = -1;
 	GLint denoiseLuma_ = -1;
 	GLint denoiseChroma_ = -1;
+	GLint sharpenAmount_ = -1;
+	GLint sharpenThreshold_ = -1;
 
 	Size nativeOutputSize_;
 	Rectangle window_;

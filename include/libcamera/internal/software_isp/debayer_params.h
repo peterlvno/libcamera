@@ -47,6 +47,14 @@ struct DebayerParams {
 	 */
 	float denoiseLuma = 0.0;
 	float denoiseChroma = 0.0;
+
+	/*
+	 * Sharpening in the same pass: unsharp mask amount on luma, and the
+	 * detail (gamma-encoded units) below which nothing is sharpened.
+	 * Amount 0 is off; any of denoise or sharpen on runs the pass.
+	 */
+	float sharpenAmount = 0.0;
+	float sharpenThreshold = 0.0;
 };
 
 } /* namespace libcamera */
