@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <array>
 #include <stdint.h>
 
 #include "libcamera/internal/matrix.h"
@@ -27,6 +28,18 @@ struct DebayerParams {
 	float gamma = 1.0;
 	float contrastExp = 1.0;
 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
+
+	/*
+	 * Lens shading correction: a kLscWidth x kLscHeight mesh of R/G/B gains
+	 * spanning the image edge to edge, as RGBA8 texels. gain = 1 + v / 255 *
+	 * lscRange; lscRange 0 means off. The GPU interpolates between nodes.
+	 * lscRevision changes whenever the mesh does, so it's uploaded only then.
+	 */
+	static constexpr unsigned int kLscWidth = 17;
+	static constexpr unsigned int kLscHeight = 13;
+	std::array<uint8_t, kLscWidth * kLscHeight * 4> lscMesh = {};
+	float lscRange = 0.0;
+	uint32_t lscRevision = 0;
 };
 
 } /* namespace libcamera */

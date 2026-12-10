@@ -111,6 +111,12 @@ private:
 	/* Contrast */
 	GLint contrastExpUniformDataIn_;
 
+	/* Lens shading: mesh texture on unit 2, uploaded when its revision changes */
+	GLint lscTextureUniform_;
+	GLint lscRangeUniform_;
+	GLuint lscTexture_ = 0;
+	uint32_t lscRevision_ = 0;
+
 	Size nativeOutputSize_;
 	Rectangle window_;
 	std::unique_ptr<SwStatsCpu> stats_;
