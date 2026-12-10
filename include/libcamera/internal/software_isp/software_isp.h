@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <libcamera/base/class.h>
@@ -55,6 +56,7 @@ public:
 
 	bool isValid() const;
 	bool contrastAfEnabled() const { return contrastAf_ && gpuDebayer_; }
+	std::pair<int32_t, int32_t> contrastAfRange() const { return contrastAfRange_; }
 
 	std::vector<PixelFormat> formats(PixelFormat input);
 
@@ -102,6 +104,7 @@ private:
 	DmaBufAllocator dmaHeap_;
 	bool ccmEnabled_;
 	bool contrastAf_ = false;
+	std::pair<int32_t, int32_t> contrastAfRange_{ -1, -1 };
 	bool gpuDebayer_;
 
 	std::unique_ptr<ipa::soft::IPAProxySoft> ipa_;

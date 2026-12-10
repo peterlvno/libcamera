@@ -58,7 +58,8 @@ public:
 		 const IPACameraSensorInfo &sensorInfo,
 		 const ControlInfoMap &sensorControls,
 		 ControlInfoMap *ipaControls,
-		 bool *ccmEnabled, bool *contrastAf) override;
+		 bool *ccmEnabled, bool *contrastAf, int32_t *focusStart,
+		 int32_t *focusEnd) override;
 	int configure(const IPAConfigInfo &configInfo) override;
 
 	int start() override;
@@ -98,7 +99,8 @@ int IPASoftSimple::init(const IPASettings &settings,
 			const IPACameraSensorInfo &sensorInfo,
 			const ControlInfoMap &sensorControls,
 			ControlInfoMap *ipaControls,
-			bool *ccmEnabled, bool *contrastAf)
+			bool *ccmEnabled, bool *contrastAf, int32_t *focusStart,
+			int32_t *focusEnd)
 {
 	camHelper_ = CameraSensorHelperFactoryBase::create(settings.sensorModel);
 	if (!camHelper_) {
@@ -138,6 +140,9 @@ int IPASoftSimple::init(const IPASettings &settings,
 
 	*ccmEnabled = context_.ccmEnabled;
 	*contrastAf = (*data)["contrast-autofocus"].get<bool>(false);
+	const auto &range = (*data)["contrast-autofocus-range"];
+	*focusStart = range[0].get<int32_t>(-1);
+	*focusEnd = range[1].get<int32_t>(-1);
 
 	params_ = nullptr;
 	stats_ = nullptr;

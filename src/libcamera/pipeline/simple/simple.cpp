@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -360,7 +361,12 @@ public:
 		int32_t position = -1;
 		int32_t bestPosition = 0;
 		int32_t bestScore = 0;
+		int32_t worstScore = 0;
+		int32_t first = 0;
+		int32_t last = 0;
 		int32_t upper = 0;
+		bool bounded = false;
+		bool fine = false;
 		int32_t step = 128;
 		int32_t referenceScore = 0;
 		unsigned int changedSamples = 0;
@@ -392,6 +398,7 @@ private:
 	void setSensorControls(const ControlList &sensorControls);
 	void updateContrastFocus(uint32_t frame, const ControlList &metadata);
 	bool moveContrastFocus(uint32_t frame, int32_t position);
+	void startContrastScan(uint32_t frame, int32_t first, int32_t last, bool bounded);
 };
 
 class SimpleCameraConfiguration : public CameraConfiguration
@@ -1078,6 +1085,23 @@ bool SimpleCameraData::moveContrastFocus(uint32_t frame, int32_t position)
 	return true;
 }
 
+void SimpleCameraData::startContrastScan(uint32_t frame, int32_t first,
+					 int32_t last, bool bounded)
+{
+	auto &af = contrastFocus_;
+	af.first = first;
+	af.last = last;
+	af.upper = last;
+	af.bestPosition = first;
+	af.bestScore = 0;
+	af.worstScore = std::numeric_limits<int32_t>::max();
+	af.bounded = bounded;
+	af.fine = false;
+	af.step = bounded ? 96 : 128;
+	LOG(SimplePipeline, Debug) << "Contrast AF scanning " << first << "-" << last;
+	moveContrastFocus(frame, first);
+}
+
 void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &metadata)
 {
 	auto &af = contrastFocus_;
@@ -1119,11 +1143,11 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 		af.stableSamples = stable ? af.stableSamples + 1 : 0;
 		if (af.stableSamples < 3 || *score <= 0)
 			return;
-		af.bestPosition = min;
-		af.bestScore = 0;
-		af.step = 128;
-		af.upper = max;
-		moveContrastFocus(frame, min);
+		const auto [configuredFirst, configuredLast] = swIsp_->contrastAfRange();
+		const int32_t first = std::max(min, configuredFirst);
+		const int32_t last = std::min(max, configuredLast);
+		const bool bounded = first < last && (first > min || last < max);
+		startContrastScan(frame, bounded ? first : min, bounded ? last : max, bounded);
 		return;
 	}
 
@@ -1133,6 +1157,7 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 
 	LOG(SimplePipeline, Debug) << "Contrast AF position " << af.position
 				   << " score " << *score;
+	af.worstScore = std::min(af.worstScore, *score);
 	if (*score > af.bestScore) {
 		af.bestScore = *score;
 		af.bestPosition = af.position;
@@ -1143,11 +1168,24 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 		return;
 	}
 
-	if (af.step == 128) {
+	if (!af.fine) {
 		const int32_t coarse = af.bestPosition;
+		const int32_t radius = af.step;
+		af.fine = true;
 		af.step = 32;
-		af.upper = std::min(coarse + 128, max);
-		moveContrastFocus(frame, std::max(coarse - 128, min));
+		af.upper = std::min(coarse + radius, af.last);
+		moveContrastFocus(frame, std::max(coarse - radius, af.first));
+		return;
+	}
+
+	const bool boundary =
+		(af.first > min && af.bestPosition - af.first <= af.step) ||
+		(af.last < max && af.last - af.bestPosition <= af.step);
+	const bool weakPeak = !af.bestScore ||
+			      af.bestScore - af.worstScore < af.bestScore / 8;
+	if (af.bounded && (boundary || weakPeak)) {
+		LOG(SimplePipeline, Debug) << "Contrast AF falling back to the full lens range";
+		startContrastScan(frame, min, max, false);
 		return;
 	}
 
