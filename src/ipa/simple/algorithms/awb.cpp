@@ -26,11 +26,60 @@ LOG_DEFINE_CATEGORY(IPASoftAwb)
 
 namespace ipa::soft::algorithms {
 
-int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+namespace {
+
+constexpr float kMinGain = 0.25f;
+constexpr float kMaxGain = 4.0f;
+
+/* Nominal colour temperatures of the AwbMode presets. */
+std::optional<float> presetTemperature(controls::AwbModeEnum mode)
 {
+	switch (mode) {
+	case controls::AwbIncandescent:
+		return 2700.0f;
+	case controls::AwbTungsten:
+		return 3200.0f;
+	case controls::AwbIndoor:
+		return 4000.0f;
+	case controls::AwbFluorescent:
+		return 4200.0f;
+	case controls::AwbDaylight:
+		return 5500.0f;
+	case controls::AwbCloudy:
+		return 7000.0f;
+	default:
+		return std::nullopt;
+	}
+}
+
+} /* namespace */
+
+int Awb::init(IPAContext &context, const ValueNode &tuningData)
+{
+	auto &cmap = context.ctrlMap;
+	cmap[&controls::AwbEnable] = ControlInfo(false, true, true);
+	cmap[&controls::ColourGains] = ControlInfo(kMinGain, kMaxGain, 1.0f);
+
+	/*
+	 * An optional neutral locus, as [kelvin, R/G, B/G] points in ascending
+	 * temperature, enables ColourTemperature and the AwbMode presets.
+	 */
+	for (const auto &point : tuningData["locus"].asList()) {
+		const LocusPoint p{ point[0].get<float>(0.0f), point[1].get<float>(0.0f),
+				    point[2].get<float>(0.0f) };
+		if (p.kelvin < 1000.0f || p.rg <= 0.0f || p.bg <= 0.0f ||
+		    (!locus_.empty() && p.kelvin <= locus_.back().kelvin)) {
+			LOG(IPASoftAwb, Warning) << "Invalid AWB locus, ignoring it";
+			locus_.clear();
+			break;
+		}
+		locus_.push_back(p);
+	}
 	const auto &tiled = tuningData["tiled"];
-	if (!tiled.isDictionary())
+	if (!tiled.isDictionary()) {
+		advertiseLocus(cmap);
 		return 0;
+	}
 
 	const auto &daylight = tiled["daylight"];
 	const auto &tungsten = tiled["tungsten"];
@@ -42,11 +91,48 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 		    return !(value >= 0.25f && value <= 4.0f);
 	    }) || (range[0] == range[2] && range[1] == range[3])) {
 		LOG(IPASoftAwb, Warning) << "Invalid tiled AWB neutral range";
+		advertiseLocus(cmap);
 		return 0;
 	}
 
 	neutralRange_ = range;
+
+	/*
+	 * Without an explicit locus, take the tiled neutral range as 5500 K
+	 * and 2850 K points, extended in mired to 2500 K and 7500 K.
+	 */
+	if (locus_.empty()) {
+		const auto at = [&](float kelvin) {
+			const float t = (1.0f / kelvin - 1.0f / 5500.0f) /
+					(1.0f / 2850.0f - 1.0f / 5500.0f);
+			return LocusPoint{ kelvin, std::max(std::lerp(range[0], range[2], t), 0.05f),
+					   std::max(std::lerp(range[1], range[3], t), 0.05f) };
+		};
+		locus_ = { at(2500.0f), at(2850.0f), at(5500.0f), at(7500.0f) };
+	}
+
+	advertiseLocus(cmap);
 	return 0;
+}
+
+void Awb::advertiseLocus(ControlInfoMap::Map &cmap)
+{
+	if (locus_.size() < 2) {
+		locus_.clear();
+		return;
+	}
+
+	cmap[&controls::ColourTemperature] =
+		ControlInfo(static_cast<int32_t>(locus_.front().kelvin),
+			    static_cast<int32_t>(locus_.back().kelvin), 5500);
+	std::vector<ControlValue> modes;
+	for (const auto &value : controls::AwbModeValues) {
+		const auto mode = static_cast<controls::AwbModeEnum>(value.get<int32_t>());
+		if (mode == controls::AwbAuto || presetTemperature(mode))
+			modes.push_back(value);
+	}
+	cmap[&controls::AwbMode] =
+		ControlInfo(modes, ControlValue(static_cast<int32_t>(controls::AwbAuto)));
 }
 
 int Awb::configure(IPAContext &context,
@@ -60,12 +146,105 @@ int Awb::configure(IPAContext &context,
 	return 0;
 }
 
+RGB<float> Awb::gainsForTemperature(float kelvin) const
+{
+	/* Interpolate linearly in mired, which tracks the locus closely. */
+	const LocusPoint *a = &locus_.front();
+	const LocusPoint *b = &locus_.back();
+	kelvin = std::clamp(kelvin, a->kelvin, b->kelvin);
+	for (std::size_t i = 1; i < locus_.size(); ++i) {
+		if (kelvin <= locus_[i].kelvin) {
+			a = &locus_[i - 1];
+			b = &locus_[i];
+			break;
+		}
+	}
+	const float t = (1.0f / kelvin - 1.0f / a->kelvin) /
+			(1.0f / b->kelvin - 1.0f / a->kelvin);
+	const float rg = std::lerp(a->rg, b->rg, t);
+	const float bg = std::lerp(a->bg, b->bg, t);
+	return RGB<float>{ { std::clamp(1.0f / rg, kMinGain, kMaxGain), 1.0f,
+			     std::clamp(1.0f / bg, kMinGain, kMaxGain) } };
+}
+
+unsigned int Awb::temperatureForGains(const RGB<float> &gains) const
+{
+	if (locus_.empty()) {
+		RGB<double> rgb{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+		return estimateCCT(rgb);
+	}
+
+	/* Project the neutral onto the nearest segment of the locus. */
+	const float rg = gains.g() / gains.r();
+	const float bg = gains.g() / gains.b();
+	float best = std::numeric_limits<float>::max();
+	float kelvin = locus_.front().kelvin;
+	for (std::size_t i = 1; i < locus_.size(); ++i) {
+		const auto &a = locus_[i - 1];
+		const auto &b = locus_[i];
+		const float dr = b.rg - a.rg;
+		const float db = b.bg - a.bg;
+		const float t = std::clamp(((rg - a.rg) * dr + (bg - a.bg) * db) /
+						   (dr * dr + db * db),
+					   0.0f, 1.0f);
+		const float er = rg - (a.rg + t * dr);
+		const float eb = bg - (a.bg + t * db);
+		if (er * er + eb * eb < best) {
+			best = er * er + eb * eb;
+			kelvin = 1.0f / std::lerp(1.0f / a.kelvin, 1.0f / b.kelvin, t);
+		}
+	}
+	return static_cast<unsigned int>(std::lround(kelvin));
+}
+
+void Awb::queueRequest(IPAContext &context,
+		       [[maybe_unused]] const uint32_t frame,
+		       [[maybe_unused]] IPAFrameContext &frameContext,
+		       const ControlList &controls)
+{
+	auto preset = [&]() -> std::optional<RGB<float>> {
+		if (locus_.empty())
+			return std::nullopt;
+		if (auto kelvin = presetTemperature(mode_))
+			return gainsForTemperature(*kelvin);
+		return std::nullopt;
+	};
+
+	if (const auto mode = controls.get(controls::AwbMode); mode && !locus_.empty())
+		mode_ = static_cast<controls::AwbModeEnum>(*mode);
+
+	if (const auto enable = controls.get(controls::AwbEnable))
+		autoEnabled_ = *enable;
+
+	if (autoEnabled_) {
+		fixedGains_ = preset();
+		return;
+	}
+
+	/* AWB off: hold the gains in use unless the request sets new ones. */
+	if (!fixedGains_)
+		fixedGains_ = gainsValid_ ? context.activeState.awb.gains
+					  : preset().value_or(RGB<float>{ { 1.0f, 1.0f, 1.0f } });
+
+	if (const auto kelvin = controls.get(controls::ColourTemperature);
+	    kelvin && !locus_.empty())
+		fixedGains_ = gainsForTemperature(static_cast<float>(*kelvin));
+
+	if (const auto gains = controls.get(controls::ColourGains))
+		fixedGains_ = RGB<float>{ { std::clamp((*gains)[0], kMinGain, kMaxGain), 1.0f,
+					    std::clamp((*gains)[1], kMinGain, kMaxGain) } };
+}
+
 void Awb::prepare(IPAContext &context,
 		  [[maybe_unused]] const uint32_t frame,
 		  IPAFrameContext &frameContext,
 		  DebayerParams *params)
 {
 	auto &gains = context.activeState.awb.gains;
+	if (fixedGains_) {
+		gains = *fixedGains_;
+		gainsValid_ = true;
+	}
 
 	frameContext.gains = gains;
 	params->gains = gains;
@@ -128,8 +307,11 @@ void Awb::process(IPAContext &context,
 	metadata.set(controls::ColourGains, { frameContext.gains.r(),
 					      frameContext.gains.b() });
 
-	if (!stats->valid)
+	if (fixedGains_ || !stats->valid) {
+		context.activeState.awb.temperatureK = temperatureForGains(frameContext.gains);
+		metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
 		return;
+	}
 
 	/*
 	 * Black level must be subtracted to get the correct AWB ratios, they
@@ -183,8 +365,7 @@ void Awb::process(IPAContext &context,
 		}
 	}
 
-	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
-	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
+	context.activeState.awb.temperatureK = temperatureForGains(gains);
 	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
 
 	LOG(IPASoftAwb, Debug)
