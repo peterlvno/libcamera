@@ -840,6 +840,19 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("ov13b10", CameraSensorHelperOv13b10)
 
+class CameraSensorHelperS5k4h7 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperS5k4h7()
+	{
+		/* Black level of 64 at 10 bits */
+		blackLevel_ = 4096;
+		/* Analogue gain = code / 32, 32 (1x) to 512 (16x) */
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("s5k4h7", CameraSensorHelperS5k4h7)
+
 class CameraSensorHelperVd55g1 : public CameraSensorHelper
 {
 public:
