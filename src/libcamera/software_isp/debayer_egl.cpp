@@ -7,6 +7,7 @@
  *
  */
 
+#include "libcamera/internal/bayer_format.h"
 #include "debayer_egl.h"
 
 #include <algorithm>
@@ -815,7 +816,8 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 			inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
 		}
 		const bool focus = params.measureFocus &&
-				   inputPixelFormat_ == formats::SBGGR10_CSI2P;
+				   BayerFormat::fromPixelFormat(inputPixelFormat_).bitDepth == 10 &&
+				   BayerFormat::fromPixelFormat(inputPixelFormat_).packing == BayerFormat::Packing::CSI2;
 		stats_->setLsc(params, Size(width_, height_));
 		stats_->processFrame(frame, 0, inMapped.value(), Size(width_, height_),
 				     params.tiledAwb, focus);

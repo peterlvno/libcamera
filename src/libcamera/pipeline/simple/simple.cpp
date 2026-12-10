@@ -35,6 +35,7 @@
 #include <libcamera/pixel_format.h>
 #include <libcamera/stream.h>
 
+#include "libcamera/internal/bayer_format.h"
 #include "libcamera/internal/camera.h"
 #include "libcamera/internal/camera_manager.h"
 #include "libcamera/internal/camera_lens.h"
@@ -1780,7 +1781,8 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 		configInfo.sensorControls = data->sensor_->controls();
 		configInfo.measureFocus = data->swIsp_->contrastAfEnabled() &&
 					  data->sensor_->focusLens() &&
-					  inputCfg.pixelFormat == formats::SBGGR10_CSI2P;
+					  BayerFormat::fromPixelFormat(inputCfg.pixelFormat).bitDepth == 10 &&
+					  BayerFormat::fromPixelFormat(inputCfg.pixelFormat).packing == BayerFormat::Packing::CSI2;
 		data->contrastFocus_.enabled = configInfo.measureFocus;
 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
 	}

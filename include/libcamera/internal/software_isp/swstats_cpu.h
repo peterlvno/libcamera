@@ -125,6 +125,8 @@ private:
 
 	unsigned int xShift_;
 	unsigned int stride_;
+	/* Byte of the packed RAW10 group holding the even rows' green pixel */
+	unsigned int focusGreenByte_ = 1;
 	unsigned int sumShift_;
 
 	/*

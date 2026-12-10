@@ -503,6 +503,8 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
 
 	BayerFormat bayerFormat =
 		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
+	focusGreenByte_ = (bayerFormat.order == BayerFormat::GBRG ||
+			   bayerFormat.order == BayerFormat::GRBG) ? 0 : 1;
 
 	if (bayerFormat.packing == BayerFormat::Packing::None &&
 	    setupStandardBayerOrder(bayerFormat.order) == 0) {
@@ -697,7 +699,7 @@ int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size) const
 		const uint8_t *row = data + y * stride_;
 		const uint8_t *below = row + 4 * stride_;
 		for (unsigned int x = left; x + 4 < right; x += 8) {
-			const unsigned int offset = x * 5 / 4 + 1;
+			const unsigned int offset = x * 5 / 4 + focusGreenByte_;
 			const int green = row[offset];
 			const int horizontal = std::max(std::abs(green - row[offset + 5]) - 3, 0);
 			const int vertical = std::max(std::abs(green - below[offset]) - 3, 0);
