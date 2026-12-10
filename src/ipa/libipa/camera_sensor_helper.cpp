@@ -520,6 +520,19 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("gc08a3", CameraSensorHelperGc08a3)
 
+class CameraSensorHelperHi1339 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperHi1339()
+	{
+		/* Black level of 64 at 10 bits */
+		blackLevel_ = 4096;
+		/* Analogue gain = (code + 16) / 16, 0x00 (1x) to 0xf0 (16x) */
+		gain_ = AnalogueGainLinear{ 1, 16, 0, 16 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("hi1339", CameraSensorHelperHi1339)
+
 class CameraSensorHelperHm1246 : public CameraSensorHelper
 {
 public:
