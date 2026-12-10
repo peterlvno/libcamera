@@ -5,6 +5,7 @@
  * Simple Software Image Processing Algorithm module
  */
 
+#include <algorithm>
 #include <chrono>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -324,6 +325,14 @@ void IPASoftSimple::processStats(const uint32_t frame,
 	ctrls.set(V4L2_CID_EXPOSURE, frameContext.sensor.exposure);
 	ctrls.set(V4L2_CID_ANALOGUE_GAIN,
 		  static_cast<int32_t>(camHelper_ ? camHelper_->gainCode(againNew) : againNew));
+
+	const auto &agc = context_.configuration.agc;
+	if (agc.defaultVblank) {
+		int32_t vblank = std::max(*agc.defaultVblank,
+					 frameContext.sensor.exposure + agc.exposureMargin -
+					 agc.frameHeight);
+		ctrls.set(V4L2_CID_VBLANK, vblank);
+	}
 
 	setSensorControls.emit(ctrls);
 }

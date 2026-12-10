@@ -26,7 +26,9 @@ namespace ipa::soft {
 
 struct IPASessionConfiguration {
 	struct {
-		int32_t exposureMin, exposureMax;
+		int32_t exposureMin, exposureMax, longExposureMax;
+		std::optional<int32_t> defaultVblank;
+		int32_t frameHeight, exposureMargin;
 		double againMin, againMax, again10, againMinStep;
 		utils::Duration lineDuration;
 	} agc;

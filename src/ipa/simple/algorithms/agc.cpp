@@ -11,6 +11,8 @@
 #include <cmath>
 #include <stdint.h>
 
+#include <linux/v4l2-controls.h>
+
 #include <libcamera/base/log.h>
 
 #include "control_ids.h"
@@ -18,6 +20,8 @@
 namespace libcamera {
 
 LOG_DEFINE_CATEGORY(IPASoftExposure)
+
+using namespace std::literals::chrono_literals;
 
 namespace ipa::soft::algorithms {
 
@@ -65,8 +69,52 @@ Agc::Agc()
 {
 }
 
+int Agc::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+{
+	maxExposureTime_ = tuningData["max-exposure-time"].get<uint32_t>(0);
+	return 0;
+}
+
+int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+{
+	auto &agc = context.configuration.agc;
+	agc.longExposureMax = agc.exposureMax;
+
+	const auto &timing = configInfo.sensorInfo;
+	const auto vblank = configInfo.sensorControls.find(V4L2_CID_VBLANK);
+	if (!maxExposureTime_ || vblank == configInfo.sensorControls.end() ||
+	    !timing.outputSize.height || !timing.pixelRate || !timing.minLineLength)
+		return 0;
+
+	/*
+	 * This tuning option requires a driver whose exposure limit tracks
+	 * vertical blanking. Derive its exposure margin at the default mode
+	 * timing and bound the shutter by both tuning and the hardware limit.
+	 */
+	const ControlInfo &info = vblank->second;
+	const int32_t defaultVblank = info.def().get<int32_t>();
+	const int32_t frameHeight = timing.outputSize.height;
+	const int32_t margin = frameHeight + defaultVblank - agc.exposureMax;
+	if (margin < 0)
+		return 0;
+
+	const int32_t hardwareMax = frameHeight + info.max().get<int32_t>() - margin;
+	const utils::Duration lineDuration = timing.minLineLength * 1.0s / timing.pixelRate;
+	const double tuningMax = maxExposureTime_ / lineDuration.get<std::micro>();
+	const int32_t limit = std::min<double>(hardwareMax, tuningMax);
+	if (limit > agc.exposureMax) {
+		agc.longExposureMax = limit;
+		agc.lineDuration = lineDuration;
+		agc.defaultVblank = defaultVblank;
+		agc.frameHeight = frameHeight;
+		agc.exposureMargin = margin;
+	}
+	return 0;
+}
+
 void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
 {
+	const auto &agc = context.configuration.agc;
 	int32_t &exposure = frameContext.sensor.exposure;
 	double &again = frameContext.sensor.gain;
 
@@ -85,10 +133,12 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
 	float factor = 1.0f + step;
 
 	if (factor > 1.0f) {
-		/* Scene too dark: increase exposure first, then gain. */
-		if (exposure < context.configuration.agc.exposureMax) {
+		/* Keep the normal cadence until both exposure and gain run out. */
+		const int32_t limit = again >= agc.againMax ? agc.longExposureMax
+							   : agc.exposureMax;
+		if (exposure < limit) {
 			int32_t next = static_cast<int32_t>(exposure * factor);
-			exposure = std::max(next, exposure + 1);
+			exposure = std::min(std::max(next, exposure + 1), limit);
 		} else {
 			double next = again * factor;
 			if (next - again < context.configuration.agc.againMinStep)
@@ -97,8 +147,11 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
 				again = next;
 		}
 	} else {
-		/* Scene too bright: decrease gain first, then exposure. */
-		if (again > context.configuration.agc.again10) {
+		/* Recover the normal cadence before reducing gain. */
+		if (exposure > agc.exposureMax) {
+			int32_t next = static_cast<int32_t>(exposure * factor);
+			exposure = std::max(std::min(next, exposure - 1), agc.exposureMax);
+		} else if (again > agc.again10) {
 			double next = again * factor;
 			if (again - next < context.configuration.agc.againMinStep)
 				again -= context.configuration.agc.againMinStep;
@@ -110,8 +163,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
 		}
 	}
 
-	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
-			      context.configuration.agc.exposureMax);
+	exposure = std::clamp(exposure, agc.exposureMin, agc.longExposureMax);
 	again = std::clamp(again, context.configuration.agc.againMin,
 			   context.configuration.agc.againMax);
 

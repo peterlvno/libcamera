@@ -348,6 +348,7 @@ public:
 	std::map<PixelFormat, std::vector<const Configuration *>> formats_;
 
 	std::unique_ptr<DelayedControls> delayedCtrls_;
+	bool controlsVblank_ = false;
 
 	std::vector<std::unique_ptr<FrameBuffer>> conversionBuffers_;
 	struct RequestOutputs {
@@ -570,6 +571,8 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
 		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
 	};
+	if (sensor_->controls().count(V4L2_CID_VBLANK))
+		params[V4L2_CID_VBLANK] = { delays.vblankDelay, true };
 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
 
 	LOG(SimplePipeline, Debug)
@@ -1043,6 +1046,8 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
 
 void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
 {
+	const bool hasVblank = sensorControls.contains(V4L2_CID_VBLANK);
+	controlsVblank_ |= hasVblank;
 	delayedCtrls_->push(sensorControls);
 	/*
 	 * Directly apply controls now if there is no frameStart signal.
@@ -1053,7 +1058,18 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
 	 * Both problems should be fixed.
 	 */
 	if (!frameStartEmitter_) {
-		ControlList ctrls(sensorControls);
+		ControlList ctrls(sensor_->controls());
+		if (hasVblank) {
+			/* Update the exposure control range before writing exposure. */
+			ctrls.set(V4L2_CID_VBLANK, sensorControls.get(V4L2_CID_VBLANK));
+			if (sensor_->setControls(&ctrls))
+				return;
+			ctrls.clear();
+		}
+		for (const auto &[id, value] : sensorControls) {
+			if (id != V4L2_CID_VBLANK)
+				ctrls.set(id, value);
+		}
 		sensor_->setControls(&ctrls);
 	}
 }
@@ -1603,7 +1619,9 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	if (data->converter_) {
 		return data->converter_->configure(inputCfg, outputCfgs);
 	} else {
-		ipa::soft::IPAConfigInfo configInfo;
+		ipa::soft::IPAConfigInfo configInfo{};
+		if (data->sensor_->sensorInfo(&configInfo.sensorInfo))
+			configInfo.sensorInfo = {};
 		configInfo.sensorControls = data->sensor_->controls();
 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
 	}
@@ -1723,6 +1741,13 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
 	}
 
 	video->streamOff();
+	if (data->controlsVblank_) {
+		const auto &controls = data->sensor_->controls();
+		ControlList defaults(controls);
+		defaults.set(V4L2_CID_VBLANK, controls.at(V4L2_CID_VBLANK).def());
+		data->sensor_->setControls(&defaults);
+		data->controlsVblank_ = false;
+	}
 	video->releaseBuffers();
 
 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
