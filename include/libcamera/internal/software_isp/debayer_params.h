@@ -40,6 +40,13 @@ struct DebayerParams {
 	std::array<uint8_t, kLscWidth * kLscHeight * 4> lscMesh = {};
 	float lscRange = 0.0;
 	uint32_t lscRevision = 0;
+
+	/*
+	 * Denoise (second GPU pass): range tolerances in gamma-encoded units
+	 * for luma and chroma. Both 0 skips the pass.
+	 */
+	float denoiseLuma = 0.0;
+	float denoiseChroma = 0.0;
 };
 
 } /* namespace libcamera */

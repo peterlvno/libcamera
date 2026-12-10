@@ -66,6 +66,9 @@ private:
 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
 	int getShaderVariableLocations();
+	int initDenoiseShader();
+	int prepareDenoiseTarget();
+	void drawDenoise(const DebayerParams &params);
 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
 
@@ -116,6 +119,22 @@ private:
 	GLint lscRangeUniform_;
 	GLuint lscTexture_ = 0;
 	uint32_t lscRevision_ = 0;
+
+	/*
+	 * Denoise: when enabled, the debayer renders into an intermediate RGBA
+	 * texture (unit 3) and a second program filters it into the output.
+	 */
+	GLuint denoiseProgramId_ = 0;
+	GLuint denoiseFbo_ = 0;
+	GLuint denoiseTexture_ = 0;
+	uint32_t denoiseWidth_ = 0;
+	uint32_t denoiseHeight_ = 0;
+	GLint denoiseVertex_ = -1;
+	GLint denoiseTextureIn_ = -1;
+	GLint denoiseTex_ = -1;
+	GLint denoiseTexel_ = -1;
+	GLint denoiseLuma_ = -1;
+	GLint denoiseChroma_ = -1;
 
 	Size nativeOutputSize_;
 	Rectangle window_;

@@ -283,7 +283,113 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
 		return -ENODEV;
 	}
 
-	return getShaderVariableLocations();
+	int ret = getShaderVariableLocations();
+	if (ret)
+		return ret;
+
+	/* Optional: without it frames go straight to the output as before. */
+	if (initDenoiseShader())
+		LOG(Debayer, Warning) << "Denoise pass unavailable";
+	egl_.useProgram(programId_);
+
+	return 0;
+}
+
+int DebayerEGL::initDenoiseShader()
+{
+	std::vector<std::string> shaderEnv;
+	GLuint vertexShaderId = 0;
+	GLuint fragmentShaderId = 0;
+
+	egl_.pushEnv(shaderEnv, "#version 100");
+
+	if (egl_.compileVertexShader(vertexShaderId, denoise_vert, shaderEnv))
+		return -ENODEV;
+	utils::scope_exit vShaderGuard([&] { glDeleteShader(vertexShaderId); });
+
+	if (egl_.compileFragmentShader(fragmentShaderId, denoise_frag, shaderEnv))
+		return -ENODEV;
+	utils::scope_exit fShaderGuard([&] { glDeleteShader(fragmentShaderId); });
+
+	if (egl_.linkProgram(denoiseProgramId_, vertexShaderId, fragmentShaderId)) {
+		denoiseProgramId_ = 0;
+		return -ENODEV;
+	}
+
+	denoiseVertex_ = glGetAttribLocation(denoiseProgramId_, "vertexIn");
+	denoiseTextureIn_ = glGetAttribLocation(denoiseProgramId_, "textureIn");
+	denoiseTex_ = glGetUniformLocation(denoiseProgramId_, "tex");
+	denoiseTexel_ = glGetUniformLocation(denoiseProgramId_, "texel");
+	denoiseLuma_ = glGetUniformLocation(denoiseProgramId_, "lumaSigma");
+	denoiseChroma_ = glGetUniformLocation(denoiseProgramId_, "chromaSigma");
+
+	return 0;
+}
+
+int DebayerEGL::prepareDenoiseTarget()
+{
+	if (denoiseTexture_ && denoiseWidth_ == width_ && denoiseHeight_ == height_)
+		return 0;
+
+	if (!denoiseTexture_)
+		glGenTextures(1, &denoiseTexture_);
+	if (!denoiseFbo_)
+		glGenFramebuffers(1, &denoiseFbo_);
+
+	glActiveTexture(GL_TEXTURE3);
+	glBindTexture(GL_TEXTURE_2D, denoiseTexture_);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
+		     GL_UNSIGNED_BYTE, nullptr);
+	glActiveTexture(GL_TEXTURE0);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, denoiseFbo_);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+			       denoiseTexture_, 0);
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		LOG(Debayer, Error) << "Denoise target incomplete";
+		denoiseWidth_ = denoiseHeight_ = 0;
+		return -ENODEV;
+	}
+
+	denoiseWidth_ = width_;
+	denoiseHeight_ = height_;
+	LOG(Debayer, Debug) << "Denoise target " << width_ << "x" << height_;
+	return 0;
+}
+
+void DebayerEGL::drawDenoise(const DebayerParams &params)
+{
+	static const GLfloat vcoordinates[4][2] = {
+		{ -1.0f, -1.0f }, { -1.0f, +1.0f }, { +1.0f, +1.0f }, { +1.0f, -1.0f },
+	};
+	static const GLfloat tcoordinates[4][2] = {
+		{ 0.0f, 0.0f }, { 0.0f, 1.0f }, { 1.0f, 1.0f }, { 1.0f, 0.0f },
+	};
+
+	egl_.useProgram(denoiseProgramId_);
+
+	glEnableVertexAttribArray(denoiseVertex_);
+	glVertexAttribPointer(denoiseVertex_, 2, GL_FLOAT, GL_TRUE,
+			      2 * sizeof(GLfloat), vcoordinates);
+	glEnableVertexAttribArray(denoiseTextureIn_);
+	glVertexAttribPointer(denoiseTextureIn_, 2, GL_FLOAT, GL_TRUE,
+			      2 * sizeof(GLfloat), tcoordinates);
+
+	glActiveTexture(GL_TEXTURE3);
+	glBindTexture(GL_TEXTURE_2D, denoiseTexture_);
+	glActiveTexture(GL_TEXTURE0);
+
+	glUniform1i(denoiseTex_, 3);
+	glUniform2f(denoiseTexel_, 1.0f / width_, 1.0f / height_);
+	glUniform1f(denoiseLuma_, params.denoiseLuma);
+	glUniform1f(denoiseChroma_, params.denoiseChroma);
+
+	glViewport(0, 0, width_, height_);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
 }
 
 int DebayerEGL::configure(const StreamConfiguration &inputCfg,
@@ -637,12 +743,26 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
 	if (!eglImageOut)
 		return -ENOMEM;
 
-	egl_.attachTextureToFBO(*eglImageOut);
+	/* With denoise, the debayer draws into the intermediate target first. */
+	const bool denoise = denoiseProgramId_ &&
+			     (params.denoiseLuma > 0.0f || params.denoiseChroma > 0.0f) &&
+			     prepareDenoiseTarget() == 0;
+
+	egl_.useProgram(programId_);
+	if (denoise)
+		glBindFramebuffer(GL_FRAMEBUFFER, denoiseFbo_);
+	else
+		egl_.attachTextureToFBO(*eglImageOut);
 	setShaderVariableValues(*eglImageIn, params);
 
 	glViewport(0, 0, width_, height_);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
+
+	if (denoise) {
+		egl_.attachTextureToFBO(*eglImageOut);
+		drawDenoise(params);
+	}
 
 	GLenum err = glGetError();
 	if (err != GL_NO_ERROR) {
@@ -736,6 +856,15 @@ void DebayerEGL::stop()
 		glDeleteTextures(1, &lscTexture_);
 	lscTexture_ = 0;
 	lscRevision_ = 0;
+
+	if (denoiseTexture_)
+		glDeleteTextures(1, &denoiseTexture_);
+	if (denoiseFbo_)
+		glDeleteFramebuffers(1, &denoiseFbo_);
+	if (denoiseProgramId_)
+		glDeleteProgram(denoiseProgramId_);
+	denoiseTexture_ = denoiseFbo_ = denoiseProgramId_ = 0;
+	denoiseWidth_ = denoiseHeight_ = 0;
 
 	if (programId_)
 		glDeleteProgram(programId_);
