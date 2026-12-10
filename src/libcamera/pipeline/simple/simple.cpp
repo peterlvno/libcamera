@@ -1106,8 +1106,8 @@ bool SimpleCameraData::moveContrastFocus(uint32_t frame, int32_t position)
 
 	contrastFocus_.position = position;
 	lensCode_ = position;
-	/* Skip the in-flight frames and allow the actuator to settle. */
-	contrastFocus_.nextFrame = frame + 8;
+	/* Skip the in-flight frame and allow the actuator to settle. */
+	contrastFocus_.nextFrame = frame + 4;
 	return true;
 }
 
@@ -1141,6 +1141,8 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 	const bool stable = af.exposure > 0.0 &&
 			    std::abs(signal - af.exposure) <= af.exposure * 0.03;
 	af.exposure = signal;
+	/* Tracked on every frame, so a new scan need not wait for AE again. */
+	af.stableSamples = stable ? af.stableSamples + 1 : 0;
 
 	switch (afControl_.mode) {
 	case controls::AfModeManual:
@@ -1173,14 +1175,12 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 			return;
 		af.locked = false;
 		af.position = -1;
-		af.stableSamples = 0;
 	}
 
 	const auto &range = sensor_->focusLens()->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
 	const int32_t min = range.min().get<int32_t>();
 	const int32_t max = range.max().get<int32_t>();
 	if (af.position < 0) {
-		af.stableSamples = stable ? af.stableSamples + 1 : 0;
 		if (af.stableSamples < 3 || *score <= 0)
 			return;
 		const auto [configuredFirst, configuredLast] = swIsp_->contrastAfRange();
@@ -1204,14 +1204,22 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 		af.bestPosition = af.position;
 	}
 
-	if (af.position < af.upper) {
+	/*
+	 * The coarse sweep stops once it is two steps past a clear peak: further
+	 * out the picture only gets blurrier.
+	 */
+	const bool pastPeak = !af.fine &&
+			      af.position >= af.bestPosition + 2 * af.step &&
+			      *score < af.bestScore * 2 / 3;
+	if (af.position < af.upper && !pastPeak) {
 		moveContrastFocus(frame, std::min(af.position + af.step, af.upper));
 		return;
 	}
 
 	if (!af.fine) {
+		/* The peak lies within half a coarse step of the best sample. */
 		const int32_t coarse = af.bestPosition;
-		const int32_t radius = af.step;
+		const int32_t radius = af.step / 2;
 		af.fine = true;
 		af.step = 32;
 		af.upper = std::min(coarse + radius, af.last);
@@ -1301,7 +1309,6 @@ void SimpleCameraData::restartContrastFocus()
 	auto &af = contrastFocus_;
 	af.locked = false;
 	af.position = -1;
-	af.stableSamples = 0;
 	af.referenceScore = 0;
 	af.changedSamples = 0;
 }
@@ -1315,12 +1322,22 @@ void SimpleCameraData::processAfControls(const ControlList &controls)
 	if (const auto mode = controls.get(controls::AfMode)) {
 		const auto next = static_cast<controls::AfModeEnum>(*mode);
 		if (next != a.mode) {
+			LOG(SimplePipeline, Debug) << "AF mode " << *mode;
+			/*
+			 * Continuous after a tap (Auto) keeps the tapped focus, or
+			 * finishes its scan: continuous AF rescans when the scene
+			 * changes, not on the mode switch.
+			 */
+			const bool keep = a.mode == controls::AfModeAuto &&
+					  next == controls::AfModeContinuous;
 			a.mode = next;
 			a.triggered = false;
 			a.paused = false;
 			a.pauseDeferred = false;
-			a.result = controls::AfStateIdle;
-			restartContrastFocus();
+			if (!keep) {
+				a.result = controls::AfStateIdle;
+				restartContrastFocus();
+			}
 		}
 	}
 
@@ -1347,6 +1364,7 @@ void SimpleCameraData::processAfControls(const ControlList &controls)
 
 	if (const auto trigger = controls.get(controls::AfTrigger);
 	    trigger && a.mode == controls::AfModeAuto) {
+		LOG(SimplePipeline, Debug) << "AF trigger " << *trigger;
 		a.triggered = *trigger == controls::AfTriggerStart;
 		a.result = controls::AfStateIdle;
 		restartContrastFocus();
@@ -1379,6 +1397,7 @@ void SimpleCameraData::processAfControls(const ControlList &controls)
 		const int32_t code = std::clamp<int32_t>(
 			std::lround(infinity + dioptres / kMaxLensDioptres * (macro - infinity)),
 			range.min().get<int32_t>(), range.max().get<int32_t>());
+		LOG(SimplePipeline, Debug) << "AF manual lens " << *lens << " code " << code;
 		if (!sensor_->focusLens()->setFocusPosition(code))
 			lensCode_ = code;
 	}
