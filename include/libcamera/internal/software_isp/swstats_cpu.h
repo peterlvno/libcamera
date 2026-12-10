@@ -60,7 +60,8 @@ public:
 	void startFrame(uint32_t frame);
 	void finishFrame(uint32_t frame, uint32_t bufferId);
 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input,
-			  Size inputSize, bool tiledAwb, bool measureFocus);
+			  Size inputSize, bool tiledAwb, bool measureFocus,
+			  const std::array<float, 4> &focusWindow);
 
 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
 	{
@@ -108,7 +109,8 @@ private:
 
 	void processBayerFrame2(MappedFrameBuffer &in);
 	void processAwbTiles(const MappedFrameBuffer &in, Size size);
-	int32_t measureFocus(const MappedFrameBuffer &in, Size size) const;
+	int32_t measureFocus(const MappedFrameBuffer &in, Size size,
+			     const std::array<float, 4> &window) const;
 
 	processFrameFn processFrame_;
 

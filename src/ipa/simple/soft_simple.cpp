@@ -75,11 +75,18 @@ protected:
 
 private:
 	void updateExposure(double exposureMSV);
+	std::array<float, 4> focusWindow() const;
 
 	DebayerParams *params_;
 	SwIspStats *stats_;
 	std::unique_ptr<CameraSensorHelper> camHelper_;
 	ControlInfoMap sensorInfoMap_;
+
+	/* AfWindows apply with AfMetering Windows; they outlive configure(). */
+	bool afMeteringWindows_ = false;
+	std::optional<Rectangle> afWindow_;
+	/* The sensor area the frames show, in AfWindows coordinates. */
+	Rectangle frameArea_;
 
 	/* Local parameter storage */
 	struct IPAContext context_;
@@ -213,6 +220,9 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
 {
 	sensorInfoMap_ = configInfo.sensorControls;
 	params_->measureFocus = configInfo.measureFocus;
+	frameArea_ = configInfo.sensorInfo.analogCrop;
+	if (frameArea_.isNull())
+		frameArea_ = Rectangle(context_.sensorInfo.activeAreaSize);
 
 	const ControlInfo &exposureInfo = sensorInfoMap_.find(V4L2_CID_EXPOSURE)->second;
 	const ControlInfo &gainInfo = sensorInfoMap_.find(V4L2_CID_ANALOGUE_GAIN)->second;
@@ -292,6 +302,44 @@ void IPASoftSimple::queueRequest(const uint32_t frame, const ControlList &contro
 
 	for (const auto &algo : algorithms())
 		algo->queueRequest(context_, frame, frameContext, controls);
+
+	if (const auto metering = controls.get(controls::AfMetering))
+		afMeteringWindows_ = *metering == controls::AfMeteringWindows;
+	/*
+	 * AfWindows is an array, but some clients (cam scripts, libcamera-rs)
+	 * send a single window as a plain Rectangle. Take either.
+	 */
+	if (controls.contains(controls::AfWindows.id())) {
+		const ControlValue &windows = controls.get(controls::AfWindows.id());
+		if (windows.type() == ControlTypeRectangle) {
+			if (!windows.isArray())
+				afWindow_ = windows.get<Rectangle>();
+			else if (const auto list = windows.get<Span<const Rectangle>>(); !list.empty())
+				afWindow_ = list[0];
+		}
+	}
+}
+
+std::array<float, 4> IPASoftSimple::focusWindow() const
+{
+	const std::array<float, 4> centre = DebayerParams{}.focusWindow;
+	if (!afMeteringWindows_ || !afWindow_ || frameArea_.isNull())
+		return centre;
+
+	const Rectangle window = afWindow_->boundedTo(frameArea_);
+	if (window.isNull())
+		return centre;
+
+	/* A small patch gives a noisy score: measure at least 15% each way. */
+	constexpr float kMinSize = 0.15f;
+	const float width = std::clamp(static_cast<float>(window.width) / frameArea_.width,
+				       kMinSize, 1.0f);
+	const float height = std::clamp(static_cast<float>(window.height) / frameArea_.height,
+					kMinSize, 1.0f);
+	const float cx = (window.x - frameArea_.x + window.width / 2.0f) / frameArea_.width;
+	const float cy = (window.y - frameArea_.y + window.height / 2.0f) / frameArea_.height;
+	return { std::clamp(cx - width / 2, 0.0f, 1.0f - width),
+		 std::clamp(cy - height / 2, 0.0f, 1.0f - height), width, height };
 }
 
 void IPASoftSimple::computeParams(const uint32_t frame)
@@ -302,6 +350,7 @@ void IPASoftSimple::computeParams(const uint32_t frame)
 	for (const auto &algo : algorithms())
 		algo->prepare(context_, frame, frameContext, params_);
 	params_->combinedMatrix = context_.activeState.combinedMatrix;
+	params_->focusWindow = focusWindow();
 
 	setIspParams.emit();
 }

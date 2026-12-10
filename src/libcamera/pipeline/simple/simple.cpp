@@ -30,6 +30,7 @@
 #include <libcamera/camera.h>
 #include <libcamera/color_space.h>
 #include <libcamera/control_ids.h>
+#include <libcamera/property_ids.h>
 #include <libcamera/formats.h>
 #include <libcamera/geometry.h>
 #include <libcamera/pixel_format.h>
@@ -372,6 +373,8 @@ public:
 		int32_t referenceScore = 0;
 		unsigned int changedSamples = 0;
 		bool locked = false;
+		/* Lens position before the scan, kept when no peak is found. */
+		int32_t restPosition = -1;
 	} contrastFocus_;
 
 	/* Application autofocus settings; they outlive configure() and start(). */
@@ -381,6 +384,9 @@ public:
 		bool paused = false;
 		bool pauseDeferred = false;
 		controls::AfStateEnum result = controls::AfStateIdle;
+		bool meteringWindows = false;
+		/* As sent: some clients send one window as a plain Rectangle. */
+		ControlValue window;
 	} afControl_;
 	int32_t lensCode_ = -1;
 	void processAfControls(const ControlList &controls);
@@ -1181,6 +1187,7 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 		const int32_t first = std::max(min, configuredFirst);
 		const int32_t last = std::min(max, configuredLast);
 		const bool bounded = first < last && (first > min || last < max);
+		af.restPosition = lensCode_;
 		startContrastScan(frame, bounded ? first : min, bounded ? last : max, bounded);
 		return;
 	}
@@ -1223,7 +1230,10 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 		return;
 	}
 
-	if (moveContrastFocus(frame, af.bestPosition)) {
+	/* Without a clear peak (a blank wall), go back instead of guessing. */
+	const int32_t target = weakPeak && af.restPosition >= 0 ? af.restPosition
+							       : af.bestPosition;
+	if (moveContrastFocus(frame, target)) {
 		afControl_.triggered = false;
 		afControl_.result = weakPeak ? controls::AfStateFailed
 					     : controls::AfStateFocused;
@@ -1234,7 +1244,7 @@ void SimpleCameraData::updateContrastFocus(uint32_t frame, const ControlList &me
 		af.locked = true;
 		af.referenceScore = 0;
 		af.changedSamples = 0;
-		LOG(SimplePipeline, Info) << "Contrast AF selected position " << af.bestPosition
+		LOG(SimplePipeline, Info) << "Contrast AF selected position " << target
 					  << " with score " << af.bestScore;
 	}
 }
@@ -1274,6 +1284,15 @@ void SimpleCameraData::addAfControls()
 	map[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
 	map[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
 	map[&controls::LensPosition] = ControlInfo(0.0f, kMaxLensDioptres, 1.0f);
+
+	/* The IPA measures focus in the first window, in active area coordinates. */
+	Rectangle area(sensor_->resolution());
+	if (const auto areas = sensor_->properties().get(properties::PixelArrayActiveAreas);
+	    areas && !areas->empty())
+		area = Rectangle((*areas)[0].size());
+	map[&controls::AfMetering] = ControlInfo(controls::AfMeteringValues,
+						 ControlValue(controls::AfMeteringAuto));
+	map[&controls::AfWindows] = ControlInfo(Rectangle{}, area, area);
 	controlInfo_ = ControlInfoMap(std::move(map), controls::controls);
 }
 
@@ -1303,6 +1322,27 @@ void SimpleCameraData::processAfControls(const ControlList &controls)
 			a.result = controls::AfStateIdle;
 			restartContrastFocus();
 		}
+	}
+
+	/* Clients may resend the same region; rescan only when it changes. */
+	bool regionChanged = false;
+	if (const auto metering = controls.get(controls::AfMetering)) {
+		const bool windows = *metering == controls::AfMeteringWindows;
+		regionChanged = windows != a.meteringWindows;
+		a.meteringWindows = windows;
+	}
+	if (controls.contains(controls::AfWindows.id())) {
+		const ControlValue &windows = controls.get(controls::AfWindows.id());
+		if (windows != a.window) {
+			a.window = windows;
+			regionChanged |= a.meteringWindows;
+		}
+	}
+	if (regionChanged && a.mode == controls::AfModeContinuous) {
+		a.paused = false;
+		a.pauseDeferred = false;
+		a.result = controls::AfStateIdle;
+		restartContrastFocus();
 	}
 
 	if (const auto trigger = controls.get(controls::AfTrigger);

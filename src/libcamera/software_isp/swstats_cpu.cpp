@@ -686,13 +686,20 @@ void SwStatsCpu::processAwbTiles(const MappedFrameBuffer &in, Size size)
 	}
 }
 
-int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size) const
+int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size,
+				 const std::array<float, 4> &window) const
 {
-	/* Compare same-phase green pixels in the central two thirds. */
-	const unsigned int left = (size.width / 6 + 7) & ~7u;
-	const unsigned int top = (size.height / 6 + 7) & ~7u;
-	const unsigned int right = size.width - left;
-	const unsigned int bottom = size.height - top;
+	/*
+	 * Compare same-phase green pixels in the window. Keep its origin on
+	 * a multiple of 8 so that the samples stay on the same Bayer phase.
+	 */
+	const auto edge = [](float fraction, unsigned int length) {
+		return static_cast<unsigned int>(std::clamp(fraction, 0.0f, 1.0f) * length);
+	};
+	const unsigned int left = edge(window[0], size.width) & ~7u;
+	const unsigned int top = edge(window[1], size.height) & ~7u;
+	const unsigned int right = edge(window[0] + window[2], size.width);
+	const unsigned int bottom = edge(window[1] + window[3], size.height);
 	const uint8_t *data = in.planes()[0].data();
 	uint64_t energy = 0, light = 0;
 	for (unsigned int y = top; y + 4 < bottom; y += 8) {
@@ -719,6 +726,7 @@ int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size) const
  * \param[in] inputSize Size of the BGGR RAW10 frame
  * \param[in] tiledAwb Enable tiled white balance statistics
  * \param[in] measureFocus Enable contrast autofocus statistics
+ * \param[in] focusWindow Contrast autofocus region, as fractions of the frame
  *
  * This may only be called after a successful setWindow() call.
  */
@@ -790,7 +798,8 @@ void SwStatsCpu::prepareLscLine(unsigned int y)
 }
 
 void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input,
-			      Size inputSize, bool tiledAwb, bool measureFocus)
+			      Size inputSize, bool tiledAwb, bool measureFocus,
+			      const std::array<float, 4> &focusWindow)
 {
 	if (frame % kStatPerNumFrames) {
 		finishFrame(frame, bufferId);
@@ -804,7 +813,7 @@ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuff
 			 stats0_ == &SwStatsCpu::statsGBRG10PLine0))
 		processAwbTiles(input, inputSize);
 	if (measureFocus)
-		sharedStats_->focusFoM = this->measureFocus(input, inputSize);
+		sharedStats_->focusFoM = this->measureFocus(input, inputSize, focusWindow);
 	finishFrame(frame, bufferId);
 	bench_.finishFrame();
 }

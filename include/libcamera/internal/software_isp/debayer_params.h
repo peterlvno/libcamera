@@ -24,6 +24,8 @@ struct DebayerParams {
 						 0.0, 0.0, 1.0 } };
 	RGB<float> blackLevel = RGB<float>({ 0.0, 0.0, 0.0 });
 	bool measureFocus = false;
+	/* Contrast AF region as x, y, width, height fractions of the frame. */
+	std::array<float, 4> focusWindow = { 1.0f / 6, 1.0f / 6, 2.0f / 3, 2.0f / 3 };
 	bool tiledAwb = false;
 	float gamma = 1.0;
 	float contrastExp = 1.0;
