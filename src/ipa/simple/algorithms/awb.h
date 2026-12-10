@@ -36,6 +36,8 @@ public:
 
 private:
 	std::optional<std::array<float, 4>> neutralRange_;
+	unsigned int remainingTileHold_ = 0;
+	bool gainsValid_ = false;
 };
 
 } /* namespace ipa::soft::algorithms */
