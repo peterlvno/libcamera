@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <stdint.h>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "libcamera/internal/bayer_format.h"
 #include "libcamera/internal/shared_mem_object.h"
 #include "libcamera/internal/software_isp/swisp_stats.h"
+#include "libcamera/internal/software_isp/debayer_params.h"
 
 #include "benchmark.h"
 
@@ -54,6 +56,7 @@ public:
 
 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
 	void setWindow(const Rectangle &window);
+	void setLsc(const DebayerParams &params, const Size &frameSize);
 	void startFrame(uint32_t frame);
 	void finishFrame(uint32_t frame, uint32_t bufferId);
 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input,
@@ -123,6 +126,27 @@ private:
 	unsigned int xShift_;
 	unsigned int stride_;
 	unsigned int sumShift_;
+
+	/*
+	 * Lens shading applied to the statistics, so AGC and AWB judge the frame
+	 * the shader will output rather than the vignetted raw one. Only for the
+	 * 10-bit packed Bayer line functions; gains per sample of the current line
+	 * in 8.8 fixed point.
+	 */
+	void prepareLscLine(unsigned int y);
+	float lscGainAt(unsigned int channel, float u, float v) const;
+	bool lscActive_ = false;
+	/* Black level per channel in 8-bit sample units: gains apply above it. */
+	std::array<unsigned int, 3> lscBlack_ = {};
+	uint32_t lscRevision_ = 0;
+	Size lscFrameSize_;
+	std::array<std::array<float, DebayerParams::kLscWidth * DebayerParams::kLscHeight>, 3> lscGains_;
+	std::vector<uint16_t> lscLineR_;
+	std::vector<uint16_t> lscLineG_;
+	std::vector<uint16_t> lscLineB_;
+	const uint16_t *lscR_ = nullptr;
+	const uint16_t *lscG_ = nullptr;
+	const uint16_t *lscB_ = nullptr;
 
 	std::vector<SwIspStats> stats_;
 	SharedMemObject<SwIspStats> sharedStats_;

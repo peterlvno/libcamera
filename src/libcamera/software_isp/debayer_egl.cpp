@@ -816,6 +816,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 		}
 		const bool focus = params.measureFocus &&
 				   inputPixelFormat_ == formats::SBGGR10_CSI2P;
+		stats_->setLsc(params, Size(width_, height_));
 		stats_->processFrame(frame, 0, inMapped.value(), Size(width_, height_),
 				     params.tiledAwb, focus);
 	}

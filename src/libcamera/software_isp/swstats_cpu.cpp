@@ -12,6 +12,7 @@
 #include "libcamera/internal/software_isp/swstats_cpu.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include <libcamera/base/log.h>
 
@@ -179,9 +180,35 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
                                           \
 	uint64_t sumR = 0;                \
 	uint64_t sumG = 0;                \
-	uint64_t sumB = 0;
+	uint64_t sumB = 0;                \
+	unsigned int lscIndex = 0;
+
+/*
+ * With lens shading active (10-bit packed only), scale each sample's signal
+ * above black by its mesh gain and clip at the sensor maximum, as the shader
+ * does (it subtracts black before applying the mesh). Scaling the black
+ * pedestal too would add a near-constant offset to every channel in dark
+ * scenes, pulling AWB ratios towards 1 and fooling AGC.
+ */
+static inline unsigned int lscScale(unsigned int value, unsigned int black,
+				    unsigned int gain, unsigned int maxValue)
+{
+	if (value <= black)
+		return value;
+	return std::min(black + (((value - black) * gain) >> 8), maxValue);
+}
+
+#define SWSTATS_APPLY_LSC(div)                                                         \
+	if (lscR_) {                                                                   \
+		const unsigned int maxValue = 256 * (div) - 1;                         \
+		r = lscScale(r, lscBlack_[0] * (div), lscR_[lscIndex], maxValue);      \
+		g = lscScale(g, lscBlack_[1] * (div), lscG_[lscIndex], maxValue);      \
+		b = lscScale(b, lscBlack_[2] * (div), lscB_[lscIndex], maxValue);      \
+		lscIndex++;                                                            \
+	}
 
 #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+	SWSTATS_APPLY_LSC(div)             \
 	sumR += r;                         \
 	sumG += g;                         \
 	sumB += b;                         \
@@ -593,6 +620,8 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
 		/* linePointers[0] is not used by any stats0_ functions */
 		linePointers[1] = src;
 		linePointers[2] = src + stride_;
+		if (lscActive_)
+			prepareLscLine(window_.y + y + 1);
 		(this->*stats0_)(linePointers, stats_[0]);
 		src += stride_ * 2;
 	}
@@ -636,6 +665,20 @@ void SwStatsCpu::processAwbTiles(const MappedFrameBuffer &in, Size size)
 					++tile.count;
 				}
 			}
+			if (lscActive_ && lscFrameSize_.width > 1 && lscFrameSize_.height > 1) {
+				/* Tile-centre gain; clipping was judged on the raw values. */
+				const float u = std::min(1.0f, (tx + 0.5f) * tileSize / (lscFrameSize_.width - 1));
+				const float v = std::min(1.0f, (ty + 0.5f) * tileSize / (lscFrameSize_.height - 1));
+				/* Scale the signal above black only (see lscScale). */
+				auto scale = [&](uint32_t sum, unsigned int c) {
+					const float black = static_cast<float>(lscBlack_[c]) * tile.count;
+					return sum <= black ? sum
+							    : static_cast<uint32_t>(black + (sum - black) * lscGainAt(c, u, v));
+				};
+				tile.red = scale(tile.red, 0);
+				tile.green = scale(tile.green, 1);
+				tile.blue = scale(tile.blue, 2);
+			}
 			sharedStats_->awbTiles[sharedStats_->awbTileCount++] = tile;
 		}
 	}
@@ -677,6 +720,73 @@ int32_t SwStatsCpu::measureFocus(const MappedFrameBuffer &in, Size size) const
  *
  * This may only be called after a successful setWindow() call.
  */
+/**
+ * \brief Apply the debayer's lens shading mesh to the statistics
+ * \param[in] params The debayer parameters of the frame
+ * \param[in] frameSize The size of the frame the mesh spans
+ *
+ * Without it (or for formats other than 10-bit packed Bayer) the statistics
+ * describe the raw frame.
+ */
+void SwStatsCpu::setLsc(const DebayerParams &params, const Size &frameSize)
+{
+	const bool supported = stats0_ == &SwStatsCpu::statsBGGR10PLine0 ||
+			       stats0_ == &SwStatsCpu::statsGBRG10PLine0;
+	if (!supported || params.lscRange <= 0.0f) {
+		lscActive_ = false;
+		lscR_ = lscG_ = lscB_ = nullptr;
+		return;
+	}
+
+	lscFrameSize_ = frameSize;
+	/* The debayer's black level is normalised to the 8-bit sample range. */
+	for (unsigned int c = 0; c < 3; c++)
+		lscBlack_[c] = static_cast<unsigned int>(std::lround(params.blackLevel[c] * 255.0f));
+	if (!lscActive_ || params.lscRevision != lscRevision_) {
+		constexpr unsigned int nodes = DebayerParams::kLscWidth * DebayerParams::kLscHeight;
+		for (unsigned int i = 0; i < nodes; i++)
+			for (unsigned int c = 0; c < 3; c++)
+				lscGains_[c][i] = 1.0f + params.lscMesh[i * 4 + c] / 255.0f * params.lscRange;
+		lscRevision_ = params.lscRevision;
+	}
+	lscActive_ = true;
+}
+
+float SwStatsCpu::lscGainAt(unsigned int channel, float u, float v) const
+{
+	constexpr unsigned int w = DebayerParams::kLscWidth;
+	constexpr unsigned int h = DebayerParams::kLscHeight;
+	const float fx = std::clamp(u, 0.0f, 1.0f) * (w - 1);
+	const float fy = std::clamp(v, 0.0f, 1.0f) * (h - 1);
+	const unsigned int x0 = std::min<unsigned int>(fx, w - 2);
+	const unsigned int y0 = std::min<unsigned int>(fy, h - 2);
+	const float tx = fx - x0, ty = fy - y0;
+	const auto &m = lscGains_[channel];
+	return m[y0 * w + x0] * (1 - tx) * (1 - ty) + m[y0 * w + x0 + 1] * tx * (1 - ty) +
+	       m[(y0 + 1) * w + x0] * (1 - tx) * ty + m[(y0 + 1) * w + x0 + 1] * tx * ty;
+}
+
+void SwStatsCpu::prepareLscLine(unsigned int y)
+{
+	/* The 10-bit packed line functions sample every other 2x2 block: 4 pixels apart. */
+	const unsigned int samples = (window_.width + 3) / 4 + 1;
+	lscLineR_.resize(samples);
+	lscLineG_.resize(samples);
+	lscLineB_.resize(samples);
+
+	const float v = lscFrameSize_.height > 1 ? static_cast<float>(y) / (lscFrameSize_.height - 1) : 0.5f;
+	for (unsigned int k = 0; k < samples; k++) {
+		const unsigned int x = window_.x + 4 * k + 1;
+		const float u = lscFrameSize_.width > 1 ? static_cast<float>(x) / (lscFrameSize_.width - 1) : 0.5f;
+		lscLineR_[k] = static_cast<uint16_t>(std::lround(lscGainAt(0, u, v) * 256.0f));
+		lscLineG_[k] = static_cast<uint16_t>(std::lround(lscGainAt(1, u, v) * 256.0f));
+		lscLineB_[k] = static_cast<uint16_t>(std::lround(lscGainAt(2, u, v) * 256.0f));
+	}
+	lscR_ = lscLineR_.data();
+	lscG_ = lscLineG_.data();
+	lscB_ = lscLineB_.data();
+}
+
 void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input,
 			      Size inputSize, bool tiledAwb, bool measureFocus)
 {
